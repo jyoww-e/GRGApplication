@@ -201,6 +201,7 @@ async function main() {
       description:
         "Preview an exact recycler payout, then confirm; -y skips confirmation.",
     },
+    getRecyclerView: {},
     ...API_HELP,
   };
   const device = new Br08Device({ name: deviceName });
@@ -388,6 +389,9 @@ async function main() {
         printApiHelp(commandHelp, rawArguments);
       }
       continue;
+    }
+    if (command === "getRecyclerView") {
+      printRecycler(await getRecyclerView());
     }
     if (command === "cashin") {
       try {

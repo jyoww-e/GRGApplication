@@ -491,6 +491,7 @@ class Br08Device extends EventEmitter {
     this.escrow = null;
     this._activePayout = null;
     this._cashInSession = null;
+    this._activeRecyclerDenominations = null;
   }
 
   async OpenConnection(...args) {
@@ -707,6 +708,330 @@ class Br08Device extends EventEmitter {
     return { amount, currency, plan };
   }
 
+  async getRecyclerInventory(...args) {
+    if (args.length) {
+      throw new Error("getRecyclerInventory expects 0 parameters.");
+    }
+    const [billResult, unitResult, countResult] = await Promise.all([
+      this.GetCurrencyAssign(),
+      this.GetRcUnitRecv(),
+      this.GetRcUnitCount(),
+    ]);
+    const bills = billResult.data.stBillData
+      .slice(0, billResult.data.ucBillData_ValiCount)
+      .map((bill) => ({
+        code: bill.ucEscrowCode,
+        denomination: bill.uiDenomination,
+      }));
+    const units = unitResult.data.stRcUnit_unit.slice(
+      0,
+      unitResult.data.ucIsValidArrayCount,
+    );
+    const counts = countResult.data.stRcUnitCount_unit.slice(
+      0,
+      countResult.data.ucIsValidArrayCount,
+    );
+
+    return [1, 2, 3, 4].map((unit) => {
+      const assignment = units.find((item) => item.ucRcUnitNo === unit);
+      const bill = assignment
+        ? bills.find((item) => item.code === assignment.ucEscrowCode)
+        : null;
+      const stock = counts.find((item) => item.ucRcUnitNo === unit);
+      return {
+        unit,
+        denomination: bill?.denomination ?? null,
+        level: stock?.RecycleCurrentCount ?? 0,
+      };
+    });
+  }
+
+  async EmptyRecycler(...args) {
+    if (args.length) {
+      throw new Error("EmptyRecycler expects 0 parameters.");
+    }
+    if (this._activeRecyclerDenominations) {
+      throw new Error("EmptyRecycler is already running.");
+    }
+
+    await this._ensurePayoutIdle("EmptyRecycler");
+    const initialInventory = await this.getRecyclerInventory();
+    let currentInventory = initialInventory;
+    this._activeRecyclerDenominations = new Map(
+      initialInventory.map(({ unit, denomination }) => [unit, denomination]),
+    );
+    const initialLevel = initialInventory.reduce(
+      (total, recycler) => total + recycler.level,
+      0,
+    );
+
+    try {
+      while (currentInventory.some((recycler) => recycler.level > 0)) {
+        const batches = currentInventory
+          .filter((recycler) => recycler.level > 0)
+          .map((recycler) => ({
+            unit: recycler.unit,
+            count: Math.min(recycler.level, 255),
+          }));
+        const requestedCounts = new Map(
+          batches.map(({ unit, count }) => [
+            unit,
+            currentInventory.find((recycler) => recycler.unit === unit).level -
+              count,
+          ]),
+        );
+        const unitData = batches.map(({ unit, count }) => ({
+          ucRcUnitNo: unit,
+          ucNeedCashCountNum: count,
+        }));
+        const completion = this._waitForCashCountCompletion();
+        try {
+          await this.CashCount(
+            {
+              ucIsValidArrayCount: unitData.length,
+              stCashCountData_unit: [
+                ...unitData,
+                ...Array.from({ length: 4 - unitData.length }, () => ({
+                  ucRcUnitNo: 0,
+                  ucNeedCashCountNum: 0,
+                })),
+              ],
+            },
+            0,
+          );
+          await completion.promise;
+        } finally {
+          completion.cancel();
+        }
+
+        const deadline = Date.now() + 180000;
+        for (;;) {
+          const { data } = await this.GetRcUnitCount();
+          const counts = data.stRcUnitCount_unit.slice(
+            0,
+            data.ucIsValidArrayCount,
+          );
+          const reachedTargets = [...requestedCounts].every(
+            ([unit, target]) => {
+              const count = counts.find(
+                (item) => item.ucRcUnitNo === unit,
+              )?.RecycleCurrentCount;
+              return (count ?? (target === 0 ? 0 : Infinity)) <= target;
+            },
+          );
+          if (reachedTargets) break;
+          if (Date.now() >= deadline) {
+            throw new Error(
+              "Timed out waiting for CashCount to empty the requested recycler units.",
+            );
+          }
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+
+        currentInventory = await this.getRecyclerInventory();
+      }
+
+      return {
+        transferredNotes: initialLevel,
+        recyclers: currentInventory,
+      };
+    } finally {
+      this._activeRecyclerDenominations = null;
+    }
+  }
+
+  async configureRecyclerUnits(...args) {
+    const assignments =
+      args.length === 1 && args[0] !== null && typeof args[0] === "object"
+        ? args[0]
+        : args;
+    if (
+      (!Array.isArray(assignments) &&
+        (!assignments ||
+          typeof assignments !== "object" ||
+          Array.isArray(assignments))) ||
+      (Array.isArray(assignments) && assignments.length === 0)
+    ) {
+      throw new Error(
+        "assignments must be a unit-to-denomination object or a list of denominations.",
+      );
+    }
+
+    const [billResult, unitResult] = await Promise.all([
+      this.GetCurrencyAssign(),
+      this.GetRcUnitRecv(),
+    ]);
+    const bills = billResult.data.stBillData
+      .slice(0, billResult.data.ucBillData_ValiCount)
+      .map((bill) => ({
+        code: bill.ucEscrowCode,
+        countryType: bill.ucCountryType ?? 1,
+        denomination: bill.uiDenomination,
+        desc: bill.cCountryDesc || "",
+      }));
+    if (!bills.length) {
+      throw new Error("No currency denominations are assigned to this device.");
+    }
+
+    const billByCode = new Map(bills.map((bill) => [bill.code, bill]));
+    const billByDenomination = new Map(
+      bills.map((bill) => [bill.denomination, bill]),
+    );
+    const existingUnits = unitResult.data.stRcUnit_unit.slice(
+      0,
+      unitResult.data.ucIsValidArrayCount,
+    );
+    const unitBills = new Map();
+    for (const unit of existingUnits) {
+      const bill = billByCode.get(unit.ucEscrowCode);
+      if (bill) unitBills.set(unit.ucRcUnitNo, bill);
+    }
+
+    const exact = new Map();
+    const automatic = [];
+    if (Array.isArray(assignments)) {
+      for (const item of assignments) {
+        if (typeof item === "number") {
+          automatic.push(item);
+        } else if (item && typeof item === "object") {
+          const unit = Number(item.unit ?? item.rcUnit ?? item.RC);
+          const denomination = Number(item.denomination ?? item.denom);
+          if (
+            !Number.isInteger(unit) ||
+            unit < 1 ||
+            unit > 4 ||
+            !Number.isInteger(denomination)
+          ) {
+            throw new Error(
+              "list entries must be denominations or { unit, denomination }.",
+            );
+          }
+          exact.set(unit, denomination);
+        } else {
+          throw new Error(
+            "list entries must be denominations or { unit, denomination }.",
+          );
+        }
+      }
+    } else {
+      for (const [key, value] of Object.entries(assignments)) {
+        const match = /^(?:RC)?(\d+)$/i.exec(key.trim());
+        if (!match) {
+          throw new Error(`invalid recycler key "${key}". Use RC1-RC4 or 1-4.`);
+        }
+        const unit = Number(match[1]);
+        const denomination = Number(value);
+        if (unit < 1 || unit > 4 || !Number.isInteger(denomination)) {
+          throw new Error(
+            "object values must be denominations and keys RC1-RC4.",
+          );
+        }
+        exact.set(unit, denomination);
+      }
+    }
+
+    for (const denomination of [...exact.values(), ...automatic]) {
+      if (!billByDenomination.has(denomination)) {
+        throw new Error(
+          `Denomination ${denomination} is not assigned to a supported bill.`,
+        );
+      }
+    }
+    const completeAutomaticList =
+      Array.isArray(assignments) &&
+      assignments.length > 0 &&
+      assignments.every((item) => typeof item === "number");
+    const configureBothUnits = completeAutomaticList && automatic.length === 1;
+    const assignedUnits = completeAutomaticList
+      ? new Map()
+      : new Map([...unitBills.entries()].map(([unit, bill]) => [unit, bill]));
+    if (configureBothUnits) {
+      const bill = billByDenomination.get(automatic[0]);
+      assignedUnits.set(1, bill);
+      assignedUnits.set(2, bill);
+    }
+    for (const [unit, denomination] of exact) {
+      const bill = billByDenomination.get(denomination);
+      assignedUnits.set(unit, bill);
+    }
+
+    const unmatchedAutomatic = [];
+    for (const denomination of configureBothUnits ? [] : automatic) {
+      const bill = billByDenomination.get(denomination);
+      const unit = [...unitBills.entries()].find(
+        ([candidate, candidateBill]) =>
+          candidateBill.code === bill.code && !assignedUnits.has(candidate),
+      )?.[0];
+      if (unit) {
+        assignedUnits.set(unit, bill);
+      } else {
+        unmatchedAutomatic.push(denomination);
+      }
+    }
+
+    for (const denomination of unmatchedAutomatic) {
+      const bill = billByDenomination.get(denomination);
+      let unit;
+      if (completeAutomaticList) {
+        unit = [...unitBills.keys()].find(
+          (candidate) => !assignedUnits.has(candidate),
+        );
+      }
+
+      if (!unit) {
+        unit = [1, 2, 3, 4].find(
+          (candidate) =>
+            !assignedUnits.has(candidate) && !unitBills.has(candidate),
+        );
+      }
+      if (!unit) {
+        unit = [1, 2, 3, 4].find((candidate) => !assignedUnits.has(candidate));
+      }
+      if (!unit) {
+        throw new Error("No available recycler unit.");
+      }
+      assignedUnits.set(unit, bill);
+    }
+
+    const assignedEntries = [...assignedUnits.entries()]
+      .sort(([unitA], [unitB]) => unitA - unitB)
+      .map(([unit, bill]) => ({
+        ucRcUnitNo: unit,
+        ucEscrowCode: bill.code,
+        ucCountryType: bill.countryType,
+        cCountryDesc: bill.desc,
+        uiDenomination_out: 0,
+      }));
+    const stRcUnit = [
+      ...assignedEntries,
+      ...Array.from({ length: 4 - assignedEntries.length }, () => ({
+        ucRcUnitNo: 0,
+        ucEscrowCode: 0,
+        ucCountryType: 0,
+        cCountryDesc: "",
+        uiDenomination_out: 0,
+      })),
+    ];
+
+    const result = await this.SetRcUnitRecv(
+      {
+        ucIsValidArrayCount: assignedEntries.length,
+        stRcUnit_unit: stRcUnit,
+      },
+      0,
+    );
+    return {
+      configured: [...assignedUnits.keys()]
+        .sort((a, b) => a - b)
+        .map((unit) => ({
+          unit,
+          currency: assignedUnits.get(unit).desc,
+          denomination: assignedUnits.get(unit).denomination,
+        })),
+      deviceReturn: result.deviceReturn,
+    };
+  }
+
   async payoutValue(amount, expectedPlan) {
     if (!Number.isSafeInteger(amount) || amount <= 0) {
       throw new Error("amount must be a positive safe integer.");
@@ -737,7 +1062,13 @@ class Br08Device extends EventEmitter {
       for (const round of rounds) {
         await this._dispenseRound(round);
       }
-      return { paid: amount, currency, plan, rounds: rounds.length };
+      return {
+        paid: amount,
+        currency,
+        plan,
+        rounds: rounds.length,
+        recyclers: await this.getRecyclerInventory(),
+      };
     } finally {
       if (this._activePayout === payout) this._activePayout = null;
     }
@@ -788,12 +1119,12 @@ class Br08Device extends EventEmitter {
     return { plan, availableUnits, currency };
   }
 
-  async _ensurePayoutIdle() {
+  async _ensurePayoutIdle(operation = "payoutValue") {
     const { data } = await this.GetStatus();
     if (data.ucStatusID === DEVICE_STATUS.IDLE) return;
     if (data.ucStatusID !== DEVICE_STATUS.WAITING) {
       throw new Error(
-        `payoutValue requires an idle device; current status is 0x${data.ucStatusID.toString(16).toUpperCase()}.`,
+        `${operation} requires an idle device; current status is 0x${data.ucStatusID.toString(16).toUpperCase()}.`,
       );
     }
     await this.SetRecvInhibit(
@@ -894,6 +1225,54 @@ class Br08Device extends EventEmitter {
     return {
       promise,
       cancel: () => {
+        clearTimeout(timer);
+        this.off("statusChanged", onStatus);
+      },
+    };
+  }
+
+  _waitForCashCountCompletion(timeout = 180000) {
+    let active = false;
+    let settled = false;
+    let timer;
+    let resolveCompletion;
+    let rejectCompletion;
+    const promise = new Promise((resolve, reject) => {
+      resolveCompletion = resolve;
+      rejectCompletion = reject;
+    });
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      this.off("statusChanged", onStatus);
+      if (error) rejectCompletion(error);
+      else resolveCompletion();
+    };
+    const onStatus = (state) => {
+      if (state.event === "COLLECTING" || state.event === "COLLECTED") {
+        active = true;
+      } else if (state.event === "DEVICE_FAILURE") {
+        finish(
+          new Error(
+            `EmptyRecycler failed: ${state.value?.description || state.value?.code || "device failure"}.`,
+          ),
+        );
+      } else if (state.event === "IDLE" && active) {
+        finish();
+      }
+    };
+    this.on("statusChanged", onStatus);
+    timer = setTimeout(
+      () => finish(new Error("Timed out waiting for CashCount to finish.")),
+      timeout,
+    );
+    promise.catch(() => {});
+    return {
+      promise,
+      cancel: () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         this.off("statusChanged", onStatus);
       },
@@ -1074,6 +1453,25 @@ class Br08Device extends EventEmitter {
       hasData: Boolean(state.bHasData),
       data: Buffer.from(state.uc_union_devState_data_map),
       hwReturn: state.ushHwRetrun,
+      // raw: {
+      //   ushHwRetrun: state.ushHwRetrun,
+      //   stRcUnitCount: {
+      //     ucIsValidArrayCount: state.stRcUnitCount.ucIsValidArrayCount,
+      //     stRcUnitCount_unit: Array.from(
+      //       state.stRcUnitCount.stRcUnitCount_unit,
+      //       (unit) => ({
+      //         ucRcUnitNo: unit.ucRcUnitNo,
+      //         RecycleCurrentCount: unit.RecycleCurrentCount,
+      //       }),
+      //     ),
+      //   },
+      //   stSensor: Array.from(state.stSensor ?? []),
+      //   ucStatusID: state.ucStatusID,
+      //   bHasData: state.bHasData,
+      //   uc_union_devState_data_map: Array.from(
+      //     state.uc_union_devState_data_map,
+      //   ),
+      // },
       counts: state.stRcUnitCount.stRcUnitCount_unit
         .slice(0, count)
         .map((unit) => ({
@@ -1085,6 +1483,11 @@ class Br08Device extends EventEmitter {
 
   _handleState(state) {
     this.status = state.id;
+    const raw =
+      [DEVICE_STATUS.COLLECTING, DEVICE_STATUS.COLLECTED].includes(state.id) &&
+      state.raw
+        ? { raw: state.raw }
+        : {};
     let customEvent = false;
     if (state.id === DEVICE_STATUS.ESCROW) {
       this.escrow = koffi.decode(
@@ -1102,7 +1505,7 @@ class Br08Device extends EventEmitter {
     }
 
     if (state.id === DEVICE_STATUS.ESCROW) {
-      this._emitStatusChanged("STACKING", this.escrow.uiDenomination);
+      this._emitStatusChanged("ESCROW", this.escrow.uiDenomination, raw);
       if (this._cashInSession) this._acceptCashInBill();
       customEvent = true;
     } else if (state.id === DEVICE_STATUS.VEND_VALID) {
@@ -1114,7 +1517,7 @@ class Br08Device extends EventEmitter {
       this._autoAck();
     } else if (state.id === DEVICE_STATUS.PAYING) {
       if (this._recordPayoutCounts(state) === null) {
-        this._emitStatusChanged("DISPENSING", null);
+        this._emitStatusChanged("DISPENSING", null, raw);
       }
       customEvent = true;
     } else if (state.id === DEVICE_STATUS.PAY_STAY) {
@@ -1123,9 +1526,24 @@ class Br08Device extends EventEmitter {
       this._emitStatusChanged(
         state.data[0] === 0 ? "STACKED" : "STORED",
         this.escrow?.uiDenomination ?? null,
+        raw,
       );
       customEvent = true;
     } else if (state.id === DEVICE_STATUS.STACKING) {
+      customEvent = true;
+    } else if (
+      state.id === DEVICE_STATUS.COLLECTING ||
+      state.id === DEVICE_STATUS.COLLECTED
+    ) {
+      const unit = state.data[0];
+      const value = this._activeRecyclerDenominations?.has(unit)
+        ? this._activeRecyclerDenominations.get(unit)
+        : this._statusValue(state);
+      this._emitStatusChanged(
+        statusEventName(state.id),
+        value,
+        unit >= 1 && unit <= 4 ? { ...raw, unit } : raw,
+      );
       customEvent = true;
     }
 
@@ -1133,8 +1551,8 @@ class Br08Device extends EventEmitter {
       const additional =
         this._activePayout &&
         [DEVICE_STATUS.PAY_STAY, DEVICE_STATUS.PAY_VALID].includes(state.id)
-          ? { total: this._activePayout.dispensedTotal }
-          : {};
+          ? { ...raw, total: this._activePayout.dispensedTotal }
+          : raw;
       this._emitStatusChanged(
         statusEventName(state.id),
         this._statusValue(state),
@@ -1325,6 +1743,12 @@ const API_HELP = {
     description:
       "Enable bill receiving; handle escrow bills with CashIn/CashOut and stop receiving with SetRecvInhibit.",
   },
+  configureRecyclerUnits: {
+    parameters: "[assignments]",
+    sample: [{ 1: 1000, 2: 100, 3: 100, 4: 500 }],
+    description:
+      "Configure recycler units by mapping or denomination list. A single denomination in a smart list (for example [1000]) assigns it to both RC1 and RC2.",
+  },
   startCashInSession: {
     parameters: "[]",
     sample: [],
@@ -1341,11 +1765,23 @@ const API_HELP = {
     sample: [1700],
     description: "Preview an exact payout plan without dispensing notes.",
   },
+  getRecyclerInventory: {
+    parameters: "[]",
+    sample: [],
+    description:
+      "Return each recycler's denomination and remaining note level.",
+  },
+  EmptyRecycler: {
+    parameters: "[]",
+    sample: [],
+    description:
+      "Transfer the current note count from every non-empty recycler to the cash box and return final levels.",
+  },
   payoutValue: {
     parameters: "[amount, expectedPlan?]",
     sample: [1700],
     description:
-      "Dispense the requested amount immediately; pass a preview plan to ensure it has not changed.",
+      "Dispense the requested amount immediately and return updated recycler levels; pass a preview plan to ensure it has not changed.",
   },
   ...Object.fromEntries(
     Object.entries(API_DEFINITIONS).map(([name, { parameters, sample }]) => [
