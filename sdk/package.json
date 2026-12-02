@@ -1,0 +1,9 @@
+{
+  "name": "br08-device-sdk",
+  "version": "1.0.0",
+  "description": "GRG BR08 device SDK for Electron main processes",
+  "main": "device.js",
+  "dependencies": {
+    "koffi": "^3.3.8"
+  }
+}

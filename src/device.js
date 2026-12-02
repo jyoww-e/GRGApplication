@@ -494,8 +494,8 @@ class Br08Device extends EventEmitter {
     this._activeRecyclerDenominations = null;
   }
 
-  async OpenConnection(...args) {
-    if (args.length) throw new Error("OpenConnection expects 0 parameters.");
+  async initialize(...args) {
+    if (args.length) throw new Error("initialize expects 0 parameters.");
     const executableDirectory = path.dirname(process.execPath);
     const getIniFiles = () =>
       INI_FILES.map((name) => ({
@@ -506,7 +506,7 @@ class Br08Device extends EventEmitter {
         ),
         existsInCurrentDirectory: fs.existsSync(path.join(process.cwd(), name)),
       }));
-    this._trace("OpenConnection start", {
+    this._trace("initialize start", {
       logicalDeviceName: this.name,
       platform: process.platform,
       architecture: process.arch,
@@ -598,7 +598,7 @@ class Br08Device extends EventEmitter {
         readiness.cancel();
       }
     } catch (error) {
-      this._trace("OpenConnection failed", { error: error.message });
+      this._trace("initialize failed", { error: error.message });
       if (readiness) readiness.cancel();
       const cleanupErrors = [];
       if (communicationAttempted) {
@@ -625,7 +625,7 @@ class Br08Device extends EventEmitter {
       if (cleanupErrors.length) {
         throw new AggregateError(
           [error, ...cleanupErrors],
-          `OpenConnection failed and cleanup reported ${cleanupErrors.length} error(s).`,
+          `initialize failed and cleanup reported ${cleanupErrors.length} error(s).`,
         );
       }
       throw error;
@@ -643,6 +643,112 @@ class Br08Device extends EventEmitter {
       { timeout: 15000, interval: 500, label: "ready to receive bills" },
     );
     return { enabled: true, statusId: state.ucStatusID };
+  }
+
+  async setDenominationInhibit(...args) {
+    if (args.length !== 1) {
+      throw new Error("setDenominationInhibit expects 1 parameter.");
+    }
+    const configuration = args[0];
+    if (
+      !configuration ||
+      typeof configuration !== "object" ||
+      Array.isArray(configuration)
+    ) {
+      throw new Error("configuration must be an object with an accept array.");
+    }
+    const keys = Object.keys(configuration);
+    if (
+      keys.length !== 1 ||
+      keys[0] !== "accept" ||
+      !Array.isArray(configuration.accept)
+    ) {
+      throw new Error("configuration must contain only an accept array.");
+    }
+    if (
+      configuration.accept.some(
+        (denomination) =>
+          !Number.isSafeInteger(denomination) || denomination <= 0,
+      )
+    ) {
+      throw new Error("accept must contain positive integer denominations.");
+    }
+
+    const accept = new Set(configuration.accept);
+
+    const { data: assignmentData } = await this.GetCurrencyAssign();
+    const bills = assignmentData.stBillData
+      .slice(0, assignmentData.ucBillData_ValiCount)
+      .map((bill) => ({
+        code: bill.ucEscrowCode,
+        denomination: bill.uiDenomination,
+      }))
+      .filter((bill) => bill.denomination !== 0);
+    for (const bill of bills) {
+      if (
+        !Number.isInteger(bill.code) ||
+        bill.code < 0x61 ||
+        bill.code > 0x68 ||
+        !Number.isSafeInteger(bill.denomination) ||
+        bill.denomination <= 0
+      ) {
+        throw new Error("The device returned an invalid denomination assignment.");
+      }
+    }
+    const availableDenominations = new Set(
+      bills.map((bill) => bill.denomination),
+    );
+    for (const denomination of accept) {
+      if (!availableDenominations.has(denomination)) {
+        throw new Error(
+          `Denomination ${denomination} is not available for the current currency.`,
+        );
+      }
+    }
+
+    const { data: currentEnable } = await this.GetBill_escrowCode_enable();
+    const enableFlags = currentEnable.ucIsEnable_escrowCode_bill;
+    const reservedFlags =
+      currentEnable.ucIsEnable_escrowCode_bill_reservred;
+    const isEightByteArray = (value) =>
+      (Array.isArray(value) || value instanceof Uint8Array) &&
+      value.length === 8;
+    if (
+      !isEightByteArray(enableFlags) ||
+      !isEightByteArray(reservedFlags)
+    ) {
+      throw new Error("The device returned invalid bill enable settings.");
+    }
+    const enabledCodes = new Array(8).fill(0);
+    for (const bill of bills) {
+      enabledCodes[bill.code - 0x61] = Number(
+        accept.has(bill.denomination),
+      );
+    }
+
+    const result = await this.SetBill_escrowCode_enable(
+      {
+        ucIsEnable_escrowCode_bill: enabledCodes,
+        ucIsEnable_escrowCode_bill_reservred: [...reservedFlags],
+      },
+      0,
+    );
+    const enabled = [...availableDenominations]
+      .filter((denomination) =>
+        bills.some(
+          (bill) =>
+            bill.denomination === denomination &&
+            enabledCodes[bill.code - 0x61] === 1,
+        ),
+      )
+      .sort((a, b) => a - b);
+    return {
+      ...result,
+      enabled,
+      disabled: [...availableDenominations]
+        .filter((denomination) => !enabled.includes(denomination))
+        .sort((a, b) => a - b),
+    };
   }
 
   async startCashInSession(...args) {
@@ -1742,6 +1848,12 @@ const API_HELP = {
     sample: [],
     description:
       "Enable bill receiving; handle escrow bills with CashIn/CashOut and stop receiving with SetRecvInhibit.",
+  },
+  setDenominationInhibit: {
+    parameters: "[configuration]",
+    sample: [{ accept: [100, 500] }],
+    description:
+      "Accept only the listed denominations for the current currency; an empty accept list rejects all denominations.",
   },
   configureRecyclerUnits: {
     parameters: "[assignments]",

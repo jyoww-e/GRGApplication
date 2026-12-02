@@ -118,7 +118,7 @@ For an Electron main process:
   Edit those runtime copies before connecting.
   const { createDevice } = require("br08-console");
   const device = createDevice();
-  await device.OpenConnection();
+  await device.initialize();
 
 `);
 }
@@ -142,7 +142,7 @@ function printApiHelp(apiHelp, name) {
 
 function printRecommendedFlows() {
   console.log(`Initialization
-  OpenConnection []
+  initialize []
   Or call OpenLogicalDevice, RegisterCallback, SetCommPara, and Init [0] separately.
   Wait for GetStatus [] to report idle (status 0x1A).
 
@@ -171,7 +171,7 @@ async function main() {
     const { API_HELP } = require("./src/device");
     usage();
     printApiHelp({
-      OpenConnection: { parameters: "[]", sample: [] },
+      initialize: { parameters: "[]", sample: [] },
       ...API_HELP,
     });
     printRecommendedFlows();
@@ -189,7 +189,7 @@ async function main() {
 
   const { Br08Device, API_HELP } = require("./src/device");
   const commandHelp = {
-    OpenConnection: { parameters: "[]", sample: [] },
+    initialize: { parameters: "[]", sample: [] },
     cashin: {
       parameters: "",
       sample: [],
